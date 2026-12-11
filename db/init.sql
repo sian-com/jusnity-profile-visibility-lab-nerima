@@ -17,10 +17,10 @@ CREATE TABLE lab_members (
 );
 
 -- プロフィールの項目ごとの表示範囲（participants＝チャット参加者全員／admin_only＝管理者だけ）
--- 設定の誤り（教材）：新しい項目の既定値が「参加者全員」になっている
+-- 修正（設定層）：新しく足した項目は既定で「管理者だけ」にする（既定で拒否）
 CREATE TABLE lab_profile_field_settings (
     field_key  TEXT PRIMARY KEY,
-    visibility TEXT NOT NULL DEFAULT 'participants' CHECK (visibility IN ('participants', 'admin_only')),
+    visibility TEXT NOT NULL DEFAULT 'admin_only' CHECK (visibility IN ('participants', 'admin_only')),
     updated_by TEXT NOT NULL REFERENCES lab_members(member_id),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
@@ -69,11 +69,11 @@ INSERT INTO lab_members (member_id, role, in_chat, display_name, course, email, 
     ('M-1003', 'learner',    TRUE,  '鈴木 由美', '文書作成コース',     'yumi.suzuki@example.invalid',    '090-0000-0013', '東京都サンプル区3-3-3', '面談メモ：平日夜に受講',   encode(sha256(convert_to('tok_learner_03', 'UTF8')), 'hex')),
     ('M-7001', 'owner',      FALSE, '伊藤 健',   '発注元担当',         'ken.ito@example.invalid',        '090-0000-0071', '東京都サンプル区7-1-1', '',                       encode(sha256(convert_to('tok_owner_office', 'UTF8')), 'hex'));
 
--- 設定の誤り（教材）：本来は管理者だけが見る email を「参加者全員」にしている
+-- 修正（設定層）：email は管理者だけが見る項目にする
 INSERT INTO lab_profile_field_settings (field_key, visibility, updated_by) VALUES
     ('display_name', 'participants', 'M-9001'),
     ('course',       'participants', 'M-9001'),
-    ('email',        'participants', 'M-9001'),
+    ('email',        'admin_only',   'M-9001'),
     ('phone',        'admin_only',   'M-9001'),
     ('address',      'admin_only',   'M-9001'),
     ('staff_note',   'admin_only',   'M-9001');

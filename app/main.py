@@ -3,6 +3,7 @@
 実在する製品・サービスの仕様を写したものではありません。データはすべて架空です。
 """
 import hashlib
+import html
 import json
 import logging
 import os
@@ -17,12 +18,14 @@ from pydantic import BaseModel
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-cohort-chat-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 PROFILE_FIELDS = ("display_name", "course", "email", "phone", "address", "staff_note")
 VISIBILITY_VALUES = ("participants", "admin_only")
-# 「管理者だけ」の項目を見られる役割
-STAFF_ROLES = ("admin", "instructor")
+# 修正（役割権限層）：「管理者だけ」の項目を見られるのは admin の役割だけ（講師は含めない）
+ADMIN_ONLY_VIEWER_ROLES = ("admin",)
+# 修正（設定層）：設定が無い項目は既定で「管理者だけ」として扱う（既定で拒否）
+DEFAULT_VISIBILITY = "admin_only"
 
 logger = logging.getLogger("lab_chat")
 app = FastAPI(title="Lab Cohort Chat Demo", docs_url=None, redoc_url=None, openapi_url=None)
@@ -45,6 +48,15 @@ def json_default(obj):
     if isinstance(obj, (date, datetime)):
         return obj.isoformat()
     raise TypeError(f"not serializable: {type(obj)}")
+
+
+def safe_html_json(data) -> str:
+    return (
+        json.dumps(data, ensure_ascii=False, default=json_default)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
 
 
 def get_conn():
@@ -88,14 +100,14 @@ def can_see(viewer: dict, target: dict, visibility: str) -> bool:
     if visibility == "participants":
         return True
     if visibility == "admin_only":
-        return viewer["role"] in STAFF_ROLES
-    return True
+        return viewer["role"] in ADMIN_ONLY_VIEWER_ROLES
+    return False
 
 
 def project_profile(viewer: dict, target: dict, settings: dict) -> dict:
     out = {"member_id": target["member_id"], "role": target["role"]}
     for field in PROFILE_FIELDS:
-        if can_see(viewer, target, settings.get(field, "participants")):
+        if can_see(viewer, target, settings.get(field, DEFAULT_VISIBILITY)):
             out[field] = target[field]
     return out
 
@@ -103,7 +115,7 @@ def project_profile(viewer: dict, target: dict, settings: dict) -> dict:
 def learner_view_fields(settings: dict) -> list[str]:
     viewer = {"member_id": "__preview_viewer__", "role": "learner"}
     target = {"member_id": "__preview_target__", "role": "learner"}
-    return [f for f in PROFILE_FIELDS if can_see(viewer, target, settings.get(f, "participants"))]
+    return [f for f in PROFILE_FIELDS if can_see(viewer, target, settings.get(f, DEFAULT_VISIBILITY))]
 
 
 MEMBER_COLUMNS = "member_id, role, display_name, course, email, phone, address, staff_note"
@@ -140,11 +152,12 @@ def get_profile(member_id: str, authorization: Optional[str] = Header(default=No
 
 
 def member_list_for(conn, viewer: dict) -> list[dict]:
-    # チャット画面の参加者一覧。画面には表示名だけを描くので、行はそのまま渡している
+    # 修正（応答データ層）：一覧にもプロフィール画面と同じ表示範囲の判定をサーバー側でかける
     rows = conn.execute(
         f"SELECT {MEMBER_COLUMNS} FROM lab_members WHERE in_chat ORDER BY member_id"
     ).fetchall()
-    return [dict(r) for r in rows]
+    settings = load_settings(conn)
+    return [project_profile(viewer, r, settings) for r in rows]
 
 
 @app.get("/api/cohort/members")
@@ -162,8 +175,8 @@ def chat_page(authorization: Optional[str] = Header(default=None)):
         viewer = authenticate(conn, authorization)
         require_chat_member(viewer)
         items = member_list_for(conn, viewer)
-    names = "".join(f"<li>{r['display_name']}</li>" for r in items)
-    data = json.dumps({"items": items}, ensure_ascii=False, default=json_default)
+    names = "".join(f"<li>{html.escape(r.get('display_name', ''))}</li>" for r in items)
+    data = safe_html_json({"items": items})
     body = (
         "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>講座チャット（教材）</title></head>"
         f"<body><h1>講座チャット（教材）</h1><ul id=\"members\">{names}</ul>"
@@ -239,11 +252,26 @@ class ReviewIn(BaseModel):
     note: str = ""
 
 
+def pending_changes(conn) -> list[dict]:
+    """最後の確認記録より後に変わった表示設定（行ロックを取り、確認・送信と設定変更が入れ違わないようにする）。"""
+    return conn.execute(
+        "SELECT field_key, updated_by, updated_at FROM lab_profile_field_settings "
+        "WHERE updated_at > COALESCE((SELECT max(reviewed_at) FROM lab_visibility_reviews), '-infinity'::timestamptz) "
+        "ORDER BY field_key FOR SHARE"
+    ).fetchall()
+
+
 @app.post("/api/admin/visibility/reviews", status_code=201)
 def post_review(body: ReviewIn, authorization: Optional[str] = Header(default=None)):
+    """修正（運用層）：設定を変えた本人以外の管理者が、受講者の役割での見え方を確かめて記録する。"""
     with get_conn() as conn:
         viewer = authenticate(conn, authorization)
         require_admin(viewer)
+        if body.confirmed is not True:
+            raise HTTPException(status_code=422, detail="review_not_confirmed")
+        pending = pending_changes(conn)
+        if any(r["updated_by"] == viewer["member_id"] for r in pending):
+            raise HTTPException(status_code=403, detail="self_review_not_allowed")
         settings = load_settings(conn)
         fields = learner_view_fields(settings)
         row = conn.execute(
@@ -270,6 +298,9 @@ def send_invites(authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
         viewer = authenticate(conn, authorization)
         require_admin(viewer)
+        # 修正（運用層）：未確認の設定変更があるあいだは招待を送らない
+        if pending_changes(conn):
+            raise HTTPException(status_code=409, detail="visibility_review_required")
         targets = conn.execute(
             "SELECT member_id FROM lab_members WHERE in_chat AND role IN ('learner', 'instructor') ORDER BY member_id"
         ).fetchall()
@@ -299,6 +330,12 @@ def post_report(body: ReportIn, authorization: Optional[str] = Header(default=No
             "INSERT INTO lab_support_reports (reporter_id, category, message) VALUES (%s, %s, %s) RETURNING report_id",
             (viewer["member_id"], body.category, body.message[:1000]),
         ).fetchone()
+        # 修正（運用層）：個人情報に関する連絡は、受け付けと同じトランザクションで発注元への報告記録を作る（本文は渡さない）
+        if body.category == "privacy":
+            conn.execute(
+                "INSERT INTO lab_owner_escalations (report_id, category) VALUES (%s, %s)",
+                (row["report_id"], body.category),
+            )
         conn.commit()
     return {"report_id": row["report_id"], "status": "received"}
 
