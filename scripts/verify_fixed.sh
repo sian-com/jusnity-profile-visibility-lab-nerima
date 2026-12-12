@@ -15,8 +15,9 @@ EMAIL_ROW_REMOVED=0
 EMAIL_BACKUP_TABLE="vf_email_setting_backup"
 restore_email_row() {
   if [[ "$EMAIL_ROW_REMOVED" -eq 1 ]]; then
+    # trap の中や if ! の条件の中では set -e が効かないため、失敗を明示して返す
     docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d lab_cohort_chat -q -c \
-      "BEGIN; INSERT INTO lab_profile_field_settings SELECT * FROM ${EMAIL_BACKUP_TABLE} ON CONFLICT (field_key) DO NOTHING; DROP TABLE ${EMAIL_BACKUP_TABLE}; COMMIT;" >/dev/null
+      "BEGIN; INSERT INTO lab_profile_field_settings SELECT * FROM ${EMAIL_BACKUP_TABLE} ON CONFLICT (field_key) DO NOTHING; DROP TABLE ${EMAIL_BACKUP_TABLE}; COMMIT;" >/dev/null || return 1
     EMAIL_ROW_REMOVED=0
   fi
 }
@@ -321,6 +322,8 @@ expect_code "learner posts a review" 403 "$code"
 unconfirmed_review='{"confirmed": false}'
 code="$(send POST tok_admin_center_b /api/admin/visibility/reviews "$unconfirmed_review" "$TMP_DIR/l4_unconf.json")"
 expect_code "admin B posts an unconfirmed review" 422 "$code"
+code="$(send POST tok_admin_center_b /api/admin/visibility/reviews '{}' "$TMP_DIR/l4_empty_rev.json")"
+expect_code "admin B posts a review without confirmed" 422 "$code"
 code="$(send POST tok_admin_ops_a /api/admin/invites/send '{}' "$TMP_DIR/l4_send2.json")"
 expect_code "invites still blocked after rejected reviews" 409 "$code"
 c1="$(inv_count)"
@@ -360,7 +363,7 @@ if rev.get("reviewer_id") != "M-9002" or rev.get("learner_view_fields") != ["dis
 s3 = json.loads((d / "l4_send3.json").read_text(encoding="utf-8"))
 if s3.get("sent") != 4 or c2 != c0 + 4:
     sys.exit(f"FAIL: expected 4 invites after review (sent={s3}, before={c0}, after={c2})")
-print("PASS [4a]: own change -> 409, self review -> 403, learner review -> 403, unconfirmed -> 422; another admin's review unlocks sending; a new change by admin B locks sending for admin B and admin A alike.")
+print("PASS [4a]: own change -> 409, self review -> 403, learner review -> 403, unconfirmed or omitted confirmed -> 422; another admin's review unlocks sending; a new change by admin B locks sending for admin B and admin A alike.")
 PY
 report_body="{\"category\": \"privacy\", \"message\": \"my email is visible to others ${MARK2}\"}"
 code="$(send POST tok_learner_02 /api/reports "$report_body" "$TMP_DIR/l4_rep.json")"

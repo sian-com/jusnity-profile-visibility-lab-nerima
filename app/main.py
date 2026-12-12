@@ -253,7 +253,8 @@ def preview_visibility(authorization: Optional[str] = Header(default=None)):
 
 
 class ReviewIn(BaseModel):
-    confirmed: bool = True
+    # 修正（運用層）：確認したことは本文で明示させる（省略すると 422。既定値で確認済みにしない）
+    confirmed: bool
     note: str = ""
 
 
