@@ -62,7 +62,7 @@ CREATE TABLE lab_owner_escalations (
 
 INSERT INTO lab_members (member_id, role, in_chat, display_name, course, email, phone, address, staff_note, token_sha256) VALUES
     ('M-9001', 'admin',      TRUE,  '高橋 次郎', '運営担当',           'jiro.takahashi@example.invalid', '090-0000-0091', '東京都サンプル区9-1-1', '',                       encode(sha256(convert_to('tok_admin_ops_a', 'UTF8')), 'hex')),
-    ('M-9002', 'admin',      TRUE,  '中村 恵子', 'センター担当',       'keiko.nakamura@example.invalid', '090-0000-0092', '東京都サンプル区9-2-2', '',                       encode(sha256(convert_to('tok_admin_center_b', 'UTF8')), 'hex')),
+    ('M-9002', 'admin',      TRUE,  '中村 恵子', '運営事務局',         'keiko.nakamura@example.invalid', '090-0000-0092', '東京都サンプル区9-2-2', '',                       encode(sha256(convert_to('tok_admin_center_b', 'UTF8')), 'hex')),
     ('M-8001', 'instructor', TRUE,  '田中 一郎', '講師（表計算実務）', 'ichiro.tanaka@example.invalid',  '090-0000-0081', '東京都サンプル区8-1-1', '',                       encode(sha256(convert_to('tok_instructor_c', 'UTF8')), 'hex')),
     ('M-1001', 'learner',    TRUE,  '山田 花子', 'デザイン基礎コース', 'hanako.yamada@example.invalid',  '090-0000-0011', '東京都サンプル区1-1-1', '面談メモ：連絡は午前希望', encode(sha256(convert_to('tok_learner_01', 'UTF8')), 'hex')),
     ('M-1002', 'learner',    TRUE,  '佐藤 美咲', '表計算実務コース',   'misaki.sato@example.invalid',    '090-0000-0012', '東京都サンプル区2-2-2', '面談メモ：在宅で受講',     encode(sha256(convert_to('tok_learner_02', 'UTF8')), 'hex')),
