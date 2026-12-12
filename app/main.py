@@ -94,20 +94,25 @@ def load_settings(conn) -> dict:
     return {r["field_key"]: r["visibility"] for r in rows}
 
 
+def effective_visibility(settings: dict, field: str) -> str:
+    # 修正（設定層）：設定の行が無い項目（や知らない値）は「管理者だけ」として扱う（既定で拒否）
+    visibility = settings.get(field)
+    return visibility if visibility in VISIBILITY_VALUES else DEFAULT_VISIBILITY
+
+
 def can_see(viewer: dict, target: dict, visibility: str) -> bool:
     if viewer["member_id"] == target["member_id"]:
         return True
     if visibility == "participants":
         return True
-    if visibility == "admin_only":
-        return viewer["role"] in ADMIN_ONLY_VIEWER_ROLES
-    return False
+    # participants 以外（admin_only）は admin の役割だけ
+    return viewer["role"] in ADMIN_ONLY_VIEWER_ROLES
 
 
 def project_profile(viewer: dict, target: dict, settings: dict) -> dict:
     out = {"member_id": target["member_id"], "role": target["role"]}
     for field in PROFILE_FIELDS:
-        if can_see(viewer, target, settings.get(field, DEFAULT_VISIBILITY)):
+        if can_see(viewer, target, effective_visibility(settings, field)):
             out[field] = target[field]
     return out
 
@@ -115,7 +120,7 @@ def project_profile(viewer: dict, target: dict, settings: dict) -> dict:
 def learner_view_fields(settings: dict) -> list[str]:
     viewer = {"member_id": "__preview_viewer__", "role": "learner"}
     target = {"member_id": "__preview_target__", "role": "learner"}
-    return [f for f in PROFILE_FIELDS if can_see(viewer, target, settings.get(f, DEFAULT_VISIBILITY))]
+    return [f for f in PROFILE_FIELDS if can_see(viewer, target, effective_visibility(settings, f))]
 
 
 MEMBER_COLUMNS = "member_id, role, display_name, course, email, phone, address, staff_note"
@@ -253,11 +258,21 @@ class ReviewIn(BaseModel):
 
 
 def pending_changes(conn) -> list[dict]:
-    """最後の確認記録より後に変わった表示設定（行ロックを取り、確認・送信と設定変更が入れ違わないようにする）。"""
+    """最後の確認記録より後に変わった表示設定を返す。
+
+    判定の前に表示設定の表へ SHARE ロックをかけ、呼び出し元のトランザクションが終わるまで持ち続ける。
+    SHARE は UPDATE・INSERT・DELETE（ROW EXCLUSIVE）とぶつかるので、
+    - 実行中の設定変更があれば、それが確定するまで待ってから判定する（判定は確定した変更を必ず見る）。
+    - 判定のあと、確認の記録や招待の書き込みが確定するまで、新しい設定変更は始まらない。
+    このため「判定 → 別の取引で設定変更が確定 → 招待を書き込む」の入れ違いは起きず、
+    設定変更の updated_at（clock_timestamp()）と確認の reviewed_at の前後も、確定した順と一致する。
+    未確認の行が0件のときもロックはかかる（行ロックの FOR SHARE では0件のとき何も守れない）。
+    """
+    conn.execute("LOCK TABLE lab_profile_field_settings IN SHARE MODE")
     return conn.execute(
         "SELECT field_key, updated_by, updated_at FROM lab_profile_field_settings "
         "WHERE updated_at > COALESCE((SELECT max(reviewed_at) FROM lab_visibility_reviews), '-infinity'::timestamptz) "
-        "ORDER BY field_key FOR SHARE"
+        "ORDER BY field_key"
     ).fetchall()
 
 
@@ -298,7 +313,8 @@ def send_invites(authorization: Optional[str] = Header(default=None)):
     with get_conn() as conn:
         viewer = authenticate(conn, authorization)
         require_admin(viewer)
-        # 修正（運用層）：未確認の設定変更があるあいだは招待を送らない
+        # 修正（運用層）：未確認の設定変更があるあいだは、誰が送る場合でも招待を送らない
+        # （pending_changes のロックは commit まで続き、送信の途中で設定が変わることはない）
         if pending_changes(conn):
             raise HTTPException(status_code=409, detail="visibility_review_required")
         targets = conn.execute(

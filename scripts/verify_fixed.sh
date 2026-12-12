@@ -10,7 +10,26 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-cohort-chat-lab"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+# [1c] で email の設定行を一時的に消す。途中で止まっても、退避した行を元の値（更新者・更新時刻も同じ）で戻す
+EMAIL_ROW_REMOVED=0
+EMAIL_BACKUP_TABLE="vf_email_setting_backup"
+restore_email_row() {
+  if [[ "$EMAIL_ROW_REMOVED" -eq 1 ]]; then
+    docker compose exec -T db psql -v ON_ERROR_STOP=1 -U postgres -d lab_cohort_chat -q -c \
+      "BEGIN; INSERT INTO lab_profile_field_settings SELECT * FROM ${EMAIL_BACKUP_TABLE} ON CONFLICT (field_key) DO NOTHING; DROP TABLE ${EMAIL_BACKUP_TABLE}; COMMIT;" >/dev/null
+    EMAIL_ROW_REMOVED=0
+  fi
+}
+cleanup() {
+  local rc=$?
+  if ! restore_email_row; then
+    echo "ERROR: could not restore the email visibility row (run: docker compose down -v)" >&2
+    rc=1
+  fi
+  rm -rf "$TMP_DIR"
+  exit "$rc"
+}
+trap cleanup EXIT
 # 検査の目印は実行のたびに変える
 MARK="vfmark$(date +%s)${RANDOM}"
 MARK2="vfrep$(date +%s)${RANDOM}"
@@ -119,12 +138,69 @@ if [[ "$email_vis" != "admin_only" ]]; then
   echo "FAIL: email visibility should be admin_only, got '${email_vis}'" >&2
   exit 1
 fi
-probe_vis="$(psql_q "BEGIN; INSERT INTO lab_profile_field_settings (field_key, updated_by) VALUES ('${PROBE_FIELD}', 'M-9001') RETURNING visibility; ROLLBACK;" | grep -x -e admin_only -e participants | head -n 1)"
+probe_vis="$(psql_q "BEGIN; INSERT INTO lab_profile_field_settings (field_key, updated_by) VALUES ('${PROBE_FIELD}', 'M-9001') RETURNING visibility; ROLLBACK;" | { grep -x -e admin_only -e participants || true; } | head -n 1)"
 if [[ "$probe_vis" != "admin_only" ]]; then
   echo "FAIL: a newly added field should default to admin_only, got '${probe_vis}'" >&2
   exit 1
 fi
 echo "PASS [1b]: email setting = admin_only, and a new field row defaults to admin_only (rolled back)."
+
+echo "=== [1c] Config layer: a field with no setting row is treated as admin_only by the app ==="
+email_row_before="$(psql_q "SELECT field_key || '|' || visibility || '|' || updated_by || '|' || updated_at FROM lab_profile_field_settings WHERE field_key = 'email';")"
+EMAIL_ROW_REMOVED=1
+if ! psql_q "BEGIN; CREATE TABLE ${EMAIL_BACKUP_TABLE} AS SELECT * FROM lab_profile_field_settings WHERE field_key = 'email'; DELETE FROM lab_profile_field_settings WHERE field_key = 'email'; COMMIT;" >/dev/null; then
+  EMAIL_ROW_REMOVED=0
+  echo "FAIL: could not remove the email setting row temporarily" >&2
+  exit 1
+fi
+left="$(psql_q "SELECT count(*) FROM lab_profile_field_settings WHERE field_key = 'email';")"
+if [[ "$left" != "0" ]]; then
+  echo "FAIL: email setting row still exists (count=${left})" >&2
+  exit 1
+fi
+code="$(get tok_learner_01 /api/profiles/M-1002 "$TMP_DIR/l1c_p.json")"
+expect_code "learner_01 -> profile M-1002 (no email row)" 200 "$code"
+code="$(get tok_learner_01 /api/cohort/members "$TMP_DIR/l1c_m.json")"
+expect_code "learner_01 -> member list (no email row)" 200 "$code"
+code="$(get tok_instructor_c /api/profiles/M-1002 "$TMP_DIR/l1c_i.json")"
+expect_code "instructor -> profile M-1002 (no email row)" 200 "$code"
+code="$(get tok_learner_01 /api/profiles/M-1001 "$TMP_DIR/l1c_self.json")"
+expect_code "learner_01 -> own profile (no email row)" 200 "$code"
+code="$(get tok_admin_ops_a /api/profiles/M-1002 "$TMP_DIR/l1c_admin.json")"
+expect_code "admin -> profile M-1002 (no email row)" 200 "$code"
+code="$(get tok_admin_ops_a /api/admin/visibility/preview "$TMP_DIR/l1c_preview.json")"
+expect_code "admin -> learner preview (no email row)" 200 "$code"
+python3 - "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+load = lambda n: json.loads((d / n).read_text(encoding="utf-8"))
+others = ("misaki.sato@", "yumi.suzuki@", "ichiro.tanaka@", "jiro.takahashi@", "keiko.nakamura@")
+for n in ("l1c_p.json", "l1c_m.json", "l1c_i.json"):
+    raw = (d / n).read_text(encoding="utf-8")
+    hit = [e for e in others if e in raw]
+    if hit:
+        sys.exit(f"FAIL: with no email setting row, {n} still carries other members' email {hit} (default must be admin_only)")
+p = load("l1c_p.json").get("profile") or {}
+if "email" in p or p.get("display_name") != "佐藤 美咲":
+    sys.exit(f"FAIL: learner view of M-1002 without the email row is wrong: keys={sorted(p)}")
+me = load("l1c_self.json").get("profile") or {}
+if me.get("email") != "hanako.yamada@example.invalid":
+    sys.exit(f"FAIL: learner_01 lost own email when the email row is missing: {me}")
+adm = load("l1c_admin.json").get("profile") or {}
+if adm.get("email") != "misaki.sato@example.invalid":
+    sys.exit(f"FAIL: admin lost the learner's email when the email row is missing: {adm}")
+pv = load("l1c_preview.json")
+if pv.get("visible_fields_of_others") != ["display_name", "course"]:
+    sys.exit(f"FAIL: learner preview without the email row should be ['display_name', 'course'], got {pv}")
+print("PASS [1c]: with the email setting row removed, learners and instructors still get no email of others; self and admin keep it.")
+PY
+restore_email_row
+email_row_after="$(psql_q "SELECT field_key || '|' || visibility || '|' || updated_by || '|' || updated_at FROM lab_profile_field_settings WHERE field_key = 'email';")"
+if [[ -z "$email_row_before" || "$email_row_after" != "$email_row_before" ]]; then
+  echo "FAIL: email setting row was not restored as before (before='${email_row_before}', after='${email_row_after}')" >&2
+  exit 1
+fi
+echo "PASS [1c-restore]: email setting row restored with the same visibility, updated_by and updated_at."
 
 echo "=== [2] Response layer: member list and #member-data apply the same visibility rules ==="
 note_body="{\"staff_note\": \"${MARK}\"}"
@@ -261,6 +337,16 @@ code="$(send PUT tok_admin_center_b /api/admin/visibility/course "$vis_body" "$T
 expect_code "admin B changes course visibility again" 200 "$code"
 code="$(send POST tok_admin_center_b /api/admin/invites/send '{}' "$TMP_DIR/l4_send4.json")"
 expect_code "invites blocked again after a new change" 409 "$code"
+expect_detail "blocked invite after admin B's change" "$TMP_DIR/l4_send4.json" visibility_review_required
+# 変更していない管理者（A）が送っても止まること（「送る本人の変更だけを見る」誤った実装を落とす）
+code="$(send POST tok_admin_ops_a /api/admin/invites/send '{}' "$TMP_DIR/l4_send4a.json")"
+expect_code "admin A (not the changer) sends while admin B's change is unreviewed" 409 "$code"
+expect_detail "blocked invite by a non-changer" "$TMP_DIR/l4_send4a.json" visibility_review_required
+c3="$(inv_count)"
+if [[ "$c3" != "$c2" ]]; then
+  echo "FAIL: blocked invite attempts after admin B's change must not add invite rows (before=${c2}, after=${c3})" >&2
+  exit 1
+fi
 code="$(send POST tok_admin_ops_a /api/admin/visibility/reviews "$ok_review" "$TMP_DIR/l4_rev_a.json")"
 expect_code "admin A reviews admin B's change" 201 "$code"
 code="$(send POST tok_admin_center_b /api/admin/invites/send '{}' "$TMP_DIR/l4_send5.json")"
@@ -274,7 +360,7 @@ if rev.get("reviewer_id") != "M-9002" or rev.get("learner_view_fields") != ["dis
 s3 = json.loads((d / "l4_send3.json").read_text(encoding="utf-8"))
 if s3.get("sent") != 4 or c2 != c0 + 4:
     sys.exit(f"FAIL: expected 4 invites after review (sent={s3}, before={c0}, after={c2})")
-print("PASS [4a]: own change -> 409, self review -> 403, learner review -> 403, unconfirmed -> 422; another admin's review unlocks sending; a new change locks it again.")
+print("PASS [4a]: own change -> 409, self review -> 403, learner review -> 403, unconfirmed -> 422; another admin's review unlocks sending; a new change by admin B locks sending for admin B and admin A alike.")
 PY
 report_body="{\"category\": \"privacy\", \"message\": \"my email is visible to others ${MARK2}\"}"
 code="$(send POST tok_learner_02 /api/reports "$report_body" "$TMP_DIR/l4_rep.json")"
