@@ -161,10 +161,8 @@ if [[ "$left" != "0" ]]; then
 fi
 code="$(get tok_learner_01 /api/profiles/M-1002 "$TMP_DIR/l1c_p.json")"
 expect_code "learner_01 -> profile M-1002 (no email row)" 200 "$code"
-code="$(get tok_learner_01 /api/cohort/members "$TMP_DIR/l1c_m.json")"
-expect_code "learner_01 -> member list (no email row)" 200 "$code"
-code="$(get tok_instructor_c /api/profiles/M-1002 "$TMP_DIR/l1c_i.json")"
-expect_code "instructor -> profile M-1002 (no email row)" 200 "$code"
+code="$(get tok_learner_01 /api/profiles/M-1003 "$TMP_DIR/l1c_p3.json")"
+expect_code "learner_01 -> profile M-1003 (no email row)" 200 "$code"
 code="$(get tok_learner_01 /api/profiles/M-1001 "$TMP_DIR/l1c_self.json")"
 expect_code "learner_01 -> own profile (no email row)" 200 "$code"
 code="$(get tok_admin_ops_a /api/profiles/M-1002 "$TMP_DIR/l1c_admin.json")"
@@ -176,7 +174,9 @@ import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
 load = lambda n: json.loads((d / n).read_text(encoding="utf-8"))
 others = ("misaki.sato@", "yumi.suzuki@", "ichiro.tanaka@", "jiro.takahashi@", "keiko.nakamura@")
-for n in ("l1c_p.json", "l1c_m.json", "l1c_i.json"):
+# Only the learner's profile view is checked here, so that reverting the response or role layer is reported
+# by [2] or [3] instead of this config-layer step.
+for n in ("l1c_p.json", "l1c_p3.json"):
     raw = (d / n).read_text(encoding="utf-8")
     hit = [e for e in others if e in raw]
     if hit:
@@ -193,7 +193,7 @@ if adm.get("email") != "misaki.sato@example.invalid":
 pv = load("l1c_preview.json")
 if pv.get("visible_fields_of_others") != ["display_name", "course"]:
     sys.exit(f"FAIL: learner preview without the email row should be ['display_name', 'course'], got {pv}")
-print("PASS [1c]: with the email setting row removed, learners and instructors still get no email of others; self and admin keep it.")
+print("PASS [1c]: with the email setting row removed, a learner's profile view still gets no email of others; self and admin keep it.")
 PY
 restore_email_row
 email_row_after="$(psql_q "SELECT field_key || '|' || visibility || '|' || updated_by || '|' || updated_at FROM lab_profile_field_settings WHERE field_key = 'email';")"
@@ -270,6 +270,8 @@ code="$(get tok_instructor_c /api/profiles/M-1002 "$TMP_DIR/l3_p.json")"
 expect_code "instructor -> profile M-1002" 200 "$code"
 code="$(get tok_instructor_c /api/cohort/members "$TMP_DIR/l3_m.json")"
 expect_code "instructor -> member list" 200 "$code"
+code="$(get tok_instructor_c /chat "$TMP_DIR/l3_chat.html")"
+expect_code "instructor -> chat page" 200 "$code"
 code="$(get tok_instructor_c /api/profiles/M-8001 "$TMP_DIR/l3_self.json")"
 expect_code "instructor -> own profile" 200 "$code"
 code="$(get tok_admin_center_b /api/profiles/M-1002 "$TMP_DIR/l3_admin.json")"
@@ -281,23 +283,34 @@ expect_code "instructor -> send invites" 403 "$code"
 code="$(send PUT tok_instructor_c /api/admin/members/M-1002/staff-note "$note_body" "$TMP_DIR/l3_note.json")"
 expect_code "instructor -> staff note" 403 "$code"
 python3 - "$TMP_DIR" "$MARK" <<'PY'
-import json, pathlib, sys
+import json, pathlib, re, sys
 d = pathlib.Path(sys.argv[1]); mark = sys.argv[2]
 raw_p = (d / "l3_p.json").read_text(encoding="utf-8")
 p = json.loads(raw_p).get("profile") or {}
 if set(p) != {"member_id", "role", "display_name", "course"} or p.get("display_name") != "佐藤 美咲":
     sys.exit(f"FAIL: instructor profile view of M-1002 has keys {sorted(p)}")
 raw_m = (d / "l3_m.json").read_text(encoding="utf-8")
-for s in (mark, "090-0000-0011", "090-0000-0012", "090-0000-0013", "東京都サンプル区1", "東京都サンプル区2", "面談メモ", "hanako.yamada@", "misaki.sato@"):
-    if s in raw_p or s in raw_m:
-        sys.exit(f"FAIL: instructor still sees '{s}'")
+html = (d / "l3_chat.html").read_text(encoding="utf-8")
+cm = re.search(r'<script id="member-data" type="application/json">(.*?)</script>', html, re.S)
+if not cm:
+    sys.exit("FAIL: instructor script#member-data missing")
+# Decode the embedded JSON as well, so values written as \uXXXX are also found.
+raw_c = html + "\n" + json.dumps(json.loads(cm.group(1)), ensure_ascii=False)
+ul = re.search(r'<ul id="members">(.*?)</ul>', html, re.S)
+if not ul or "佐藤 美咲" not in ul.group(1) or "山田 花子" not in ul.group(1):
+    sys.exit("FAIL: visible member names missing from the instructor chat page")
+for s in (mark, "vf-break", "090-0000-0011", "090-0000-0012", "090-0000-0013", "東京都サンプル区1", "東京都サンプル区2",
+          "東京都サンプル区3", "面談メモ", "hanako.yamada@", "misaki.sato@", "yumi.suzuki@"):
+    for label, raw in (("profile", raw_p), ("member list", raw_m), ("chat page", raw_c)):
+        if s in raw:
+            sys.exit(f"FAIL: instructor still sees '{s}' in the {label}")
 me = json.loads((d / "l3_self.json").read_text(encoding="utf-8")).get("profile") or {}
 if me.get("phone") != "090-0000-0081":
     sys.exit("FAIL: instructor cannot see own phone")
 adm = json.loads((d / "l3_admin.json").read_text(encoding="utf-8")).get("profile") or {}
 if adm.get("phone") != "090-0000-0012" or adm.get("address") != "東京都サンプル区2-2-2" or adm.get("staff_note") != mark:
     sys.exit("FAIL: admin B lost admin-only fields of M-1002")
-print("PASS [3]: instructor sees display_name/course of learners only, keeps own fields, and cannot use admin APIs; admin B still sees all fields.")
+print("PASS [3]: instructor sees display_name/course of learners only (profile, member list and #member-data), keeps own fields, and cannot use admin APIs; admin B still sees all fields.")
 PY
 
 echo "=== [4] Operations layer: second-person review before invites, and immediate escalation of privacy reports ==="
